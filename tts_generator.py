@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 24000
 SAMPLE_WIDTH = 2  # 16-bit
+STRUCTURED_TTS_MODELS = {"gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"}
 
 MAX_RETRIES = 4
 RETRY_DELAY = 30.0  # 一時的なTTSエラー時のリトライ待機秒数
@@ -146,9 +147,14 @@ class TTSGenerator:
         chunk_silence = self._generate_silence(CHUNK_SILENCE_SEC)
 
         for i, chunk in enumerate(chunks):
-            prompt = self._build_multi_speaker_prompt(chunk, chunk_index=i, total_chunks=len(chunks))
             logger.info("  チャンク %d/%d (%d行) を生成中...", i + 1, len(chunks), len(chunk))
-            pcm_data = self._generate_with_retry(prompt)
+            if self.model in STRUCTURED_TTS_MODELS:
+                request = self._build_structured_tts_request(chunk)
+            else:
+                request = self._build_multi_speaker_prompt(
+                    chunk, chunk_index=i, total_chunks=len(chunks)
+                )
+            pcm_data = self._generate_with_retry(request)
             if i > 0:
                 all_pcm += chunk_silence  # チャンク間に短い無音
             all_pcm += pcm_data
@@ -454,7 +460,52 @@ Pronunciation:
 
         return text
 
-    def _generate_with_retry(self, prompt: str) -> bytes:
+    def _build_structured_tts_request(self, script: Script) -> dict:
+        """Build the 3.8 Interactions request without putting directions in spoken text."""
+        speakers = {
+            "A": {"speaker": self.host_name, "voice": self.voice_a},
+            "B": {"speaker": self.guest_name, "voice": self.voice_b},
+        }
+        style = "自然な日本語で、落ち着いた聞き取りやすいニュース番組の話し方。"
+        turns = []
+        active = {}
+        for line in script:
+            if line.speaker not in speakers:
+                raise ValueError(f"Unknown TTS speaker: {line.speaker!r}")
+            text = self._prepare_for_tts(line.text).strip()
+            if not text:
+                continue
+            speaker = speakers[line.speaker]
+            active[line.speaker] = speaker
+            turns.append({
+                "type": "text",
+                "text": text,
+                "annotations": [{
+                    "type": "speech_metadata",
+                    "speaker": speaker["speaker"],
+                    "style": style,
+                }],
+            })
+
+        if not turns:
+            raise ValueError("台本に読み上げる文がありません")
+
+        if len(active) == 1:
+            speech_config = [{"voice": next(iter(active.values()))["voice"]}]
+            for turn in turns:
+                del turn["annotations"][0]["speaker"]
+        else:
+            speech_config = {"speakers": list(active.values())}
+
+        return {
+            "input": [{"type": "user_input", "content": turns}],
+            "response_format": {"type": "audio", "mime_type": "audio/wav",
+                                "sample_rate": SAMPLE_RATE},
+            "generation_config": {"speech_config": speech_config},
+            "store": False,
+        }
+
+    def _generate_with_retry(self, request: str | dict) -> bytes:
         """リトライ付き Multi-Speaker TTS API 呼び出し"""
         for attempt in range(MAX_RETRIES):
             try:
@@ -476,7 +527,7 @@ Pronunciation:
                     time.sleep(wait)
 
                 self.requests_made = requests_made + 1
-                return self._call_tts_api(prompt)
+                return self._call_tts_api(request)
 
             except Exception as e:
                 is_transient = isinstance(e, TransientTTSError) or any(
@@ -492,8 +543,17 @@ Pronunciation:
                 raise
         raise RuntimeError(f"TTS生成に{MAX_RETRIES}回失敗しました")
 
-    def _call_tts_api(self, prompt: str) -> bytes:
+    def _call_tts_api(self, prompt: str | dict) -> bytes:
         """Multi-Speaker TTS API 呼び出し→PCMバイナリを返す"""
+        if self.model in STRUCTURED_TTS_MODELS:
+            if not isinstance(prompt, dict):
+                raise TypeError("Structured TTS requires a structured request")
+            response = self.client.interactions.create(model=self.model, **prompt)
+            return self._decode_interactions_audio(response, require_wav=True)
+
+        if not isinstance(prompt, str):
+            raise TypeError("Legacy TTS requires a text prompt")
+
         if self.model == "gemini-3.1-flash-tts-preview":
             return self._call_interactions_tts_api(prompt)
 
@@ -574,6 +634,9 @@ Pronunciation:
                 ],
             },
         )
+        return self._decode_interactions_audio(response)
+
+    def _decode_interactions_audio(self, response, *, require_wav: bool = False) -> bytes:
         audio_output = getattr(response, "output_audio", None)
         if isinstance(audio_output, dict):
             encoded_audio = audio_output.get("data")
@@ -595,7 +658,9 @@ Pronunciation:
             raise TransientTTSError("TTS応答の音声データが空です")
 
         normalized_mime_type = mime_type.lower()
-        if normalized_mime_type.startswith(("audio/wav", "audio/x-wav")):
+        if require_wav:
+            audio_bytes = self._extract_validated_pcm(audio_bytes)
+        elif normalized_mime_type.startswith(("audio/wav", "audio/x-wav")):
             audio_bytes = self._extract_pcm_from_wav(audio_bytes)
         elif normalized_mime_type.startswith(("audio/l16", "audio/pcm")):
             pass
@@ -607,6 +672,22 @@ Pronunciation:
         audio_bytes = self._trim_repeated_prefix(audio_bytes)
         logger.info("  音声データ取得: %d bytes, mime=%s", len(audio_bytes), mime_type)
         return audio_bytes
+
+    @staticmethod
+    def _extract_validated_pcm(wav_bytes: bytes) -> bytes:
+        try:
+            with wave.open(io.BytesIO(wav_bytes), "rb") as audio:
+                if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) != (
+                    1, SAMPLE_WIDTH, SAMPLE_RATE
+                ):
+                    raise TransientTTSError("TTS WAVが24 kHz・16 bit・モノラルではありません")
+                frames = audio.getnframes()
+                pcm = audio.readframes(frames)
+        except (wave.Error, EOFError) as error:
+            raise TransientTTSError("TTS応答に有効なWAVヘッダーがありません") from error
+        if not pcm or len(pcm) != frames * SAMPLE_WIDTH:
+            raise TransientTTSError("TTS WAVのPCMが空か途中で途切れています")
+        return pcm
 
     def _extract_pcm_from_wav(self, wav_bytes: bytes) -> bytes:
         """WAVバイナリからPCMデータ部分のみを抽出する"""
