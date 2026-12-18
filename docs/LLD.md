@@ -831,7 +831,8 @@ jobs:
       # - episodes/ に速報版 MP3（deep_* を除外）
       # - episodes_deep/ に深掘り版 MP3（deep_* のみ）
       # - feed.xml, feed_deep.xml, cover.jpg, cover_deep.jpg をコピー
-      # - cleanup_episodes.py で速報版・深掘り版両方の60日超エピソードを削除
+      # - cleanup_episodes.py: RSSの公開日時から60日を超えた回と音声が削除される
+      # - cleanup_orphan_mp3.py --apply: 両RSSにないMP3のうち、ファイル名の日付から60日を超えたものが削除される
 
       # Artifacts に90日間バックアップ（feed.xml, feed_deep.xml, MP3, JSON）
 ```
