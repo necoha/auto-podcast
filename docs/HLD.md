@@ -252,6 +252,7 @@ auto-podcast/
 ├── generate_cover.py              # 速報版カバーアート生成 (Pillow)
 ├── generate_cover_deep.py         # 深掘り版カバーアート生成 (Pillow)
 ├── cleanup_episodes.py            # 古いエピソードの自動削除（60日超）
+├── cleanup_orphan_mp3.py          # 両方のRSSに載っていない60日超のMP3を削除
 ├── validate_feeds.py              # デプロイ前フィード自動検証（CIでconfig値との整合性確認）
 │
 ├── pyproject.toml                 # プロジェクト定義 + 依存関係 (uv)

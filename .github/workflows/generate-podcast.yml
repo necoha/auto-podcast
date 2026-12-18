@@ -151,6 +151,9 @@ jobs:
             echo "feed_deep.xml or episodes_deep/ not found, skipping deep cleanup"
           fi
 
+      - name: Cleanup expired MP3s not in either feed
+        run: uv run python cleanup_orphan_mp3.py gh-pages-deploy --apply
+
       - name: Commit and push
         id: publish
         run: |
